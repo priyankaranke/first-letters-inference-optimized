@@ -107,7 +107,7 @@ flattening iterations or the upstream rendering contract.
 
 | Model | Plane selection and order | Independent tile recipe |
 |---|---|---|
-| Studio / Expanded9 | `model16`: exactly 16 planes, reverse those if sign=-1. `rendered17`: reverse the full 17-plane stack if needed, then take [:16]. | Clamp200 × float32(1/255); BF16 residuals / FP8 convolutions; 128px input with per-crop reflection, center96 output; stride64; pixel-centered Hann96; probability numerator / weight sum; batch32. |
+| Studio / Expanded9 | `model16`: exactly 16 planes, reverse those if sign=-1. `rendered17`: reverse the full 17-plane stack if needed, then take [:16]. | Clamp200 × float32(1/255); FP8 at widths 48/96 and BF16 at 192/384/640; FP8 convolutions; 128px input with per-crop reflection, center96 output; stride64; pixel-centered Hann96; probability numerator / weight sum; batch32. |
 | Youssef | `native24`: exactly 24 planes, reverse if needed. `rendered32`: select [3:27] first, then reverse the selected 24. | Clamp200 × float32(1/255); learned per-tile InstanceNorm; original internal trilinear 96×256×256 computed by a fused native-resolution stem; FP8 encoder / FP16 decoder; 64px tiles; stride21; batch16. |
 
 Studio/Expanded9 require an explicit 2D surface support mask. Youssef derives its
@@ -121,20 +121,33 @@ prediction. Features and predictions are never shared between overlapping tiles.
 The last partial batch repeats its last valid input only to keep the fixed batch
 shape; duplicate outputs are discarded before blending.
 
-## Accepted implementation (v1.1.0)
+## Accepted implementation (v1.2.0)
 
 - Resident raw uint8 input and coordinates; fused tile gather, clipping, scaling
   and native crop reflection; no per-tile GPU→CPU transfer.
 - Studio/Expanded9: 68 native FP8 E4M3 cuDNN convolution graphs with aligned
-  channels and FAST_FLOAT_FOR_FP8 Tensor Core compute. GroupNorm statistics remain
-  FP32; normalization/SiLU/BF16 rounding/scaling/FP8 conversion share one pass.
-  Convolution outputs and residuals remain BF16. The activation scale is fixed at
-  8, with saturating conversion; weights use one scale per tensor.
-- Studio/Expanded9: a custom single-input 3³ Tensor Core stem, plus a fused final
-  normalization/SiLU/channel projection/bias/depth-reduction kernel. These remove
-  poorly utilized small-channel library convolutions and full 3D head intermediates.
-  Decoder projection before interpolation and fused trilinear skip concatenation
-  remain enabled. GroupNorm still reduces over the complete independent tile.
+  channels and FAST_FLOAT_FOR_FP8 Tensor Core compute. Fixed measured execution
+  plans replace heuristic selection. Residual additions run inside the convolution
+  epilogue; their intermediate activation writes and reads are eliminated.
+- Studio/Expanded9: activations and residuals at widths 48/96 stay in FP8 at
+  scale 8. Widths 192/384/640 stay in BF16. This hybrid retained the speed of a
+  fully FP8-resident network while substantially reducing Studio's numerical drift.
+  Padding is initialized and passed as views; it never participates in GroupNorm.
+- Full-tile GroupNorm statistics remain FP32. Coalesced reductions feed one
+  per-channel affine coefficient calculation per tile. A matrix kernel applies
+  those coefficients and a 64 KiB lookup for SiLU/BF16 rounding/scale8/FP8
+  conversion. The table covers every BF16 bit pattern and introduces no additional
+  SiLU approximation. GroupNorm epsilon is scaled by 64 for scale8 input.
+- A custom single-input 3³ Tensor Core stem and a fused final
+  normalization/SiLU/channel projection/bias/depth-reduction kernel remove
+  inefficient small-channel library convolutions and full 3D head intermediates.
+  Decoder projection remains before interpolation. Matrix trilinear interpolation
+  and skip concatenation share one pass; the equal-depth stage needs four source
+  neighbors instead of eight. An FP8 pointwise up-projection consumes padded
+  storage through a view. Deeper up-projections retain BF16.
+- Four unused statistic reductions are omitted where the next operation is an
+  unnormalized up-projection. No tile context, layer, normalization population,
+  physical plane, model stride or prediction is shared or removed.
 - Youssef: the stem composes the original 4× trilinear interpolation, 7³
   convolution, folded bias, ReLU and XY max-pooling directly from normalized
   native 24×64×64 tiles. Three boundary-aware Tensor Core launches handle the
@@ -152,86 +165,102 @@ shape; duplicate outputs are discarded before blending.
   FP8 projections BM128/BN128/BK64/4 warps/3 stages. No runtime candidate search.
   These are fused portions of each forward, not a claim that the entire network
   runs in one kernel.
+- Inductor lowering registration is explicit for the custom GPU operators.
+  This avoids recursive diagnostic formatting of a large shared compiler graph.
+  The pinned compiler API calls this registration make_fallback; it dispatches
+  the same CUDA kernels inside the compiled full graph and does not provide a
+  legacy, eager or CPU model path.
 
 ## Measured performance and numerical limits
 
-The v1.1 comparison below starts from the previously published optimized v1.0
-commit `518a6ee68e7139c7b5679cbba342c54b5fdfe230`, rebuilt in the same
-process from its immutable engine source. The package API itself produced the
-optimized maps. Both paths used the identical 4096×4096 native region
-(01-control-w075), 3,515 Hann tiles or 30,398 Youssef tiles, fixed batches and the
-same strides. Output coverage matched exactly.
+The packaged v1.2 Engine was compared in one process against immutable v1.0
+commit `518a6ee68e7139c7b5679cbba342c54b5fdfe230` and the latest v1.1
+commit `7dfee9056cafc3da660be09cd2d5c11bb5a5b097`. Reference engines
+were rebuilt from those exact committed sources. All three paths used the same
+4096×4096 native region (01-control-w075), 3,515 independent Hann tiles,
+batch32 and stride64. Output coverage matched exactly.
 
-| Model | v1.0 seconds | v1.1 seconds | Speedup | Final-map MAE | Maximum pixel error | Positive-pixel MAE |
-|---|---:|---:|---:|---:|---:|---:|
-| Studio | 15.1027 | 9.4023 | 1.6063× | 0.00077005 | 0.302425 | 0.010370 |
-| Expanded9 | 15.0609 | 9.3825 | 1.6052× | 0.00098652 | 0.439620 | 0.010746 |
-| Youssef | 139.5155 | 61.8783 | 2.2547× | 0.00965530 | 0.122336 | 0.012619 |
+| Model | v1.0 seconds | v1.1 seconds | v1.2 seconds | v1.2 vs v1.0 | v1.2 vs v1.1 |
+|---|---:|---:|---:|---:|---:|
+| Studio | 15.0851 | 9.3697 | 7.2875 | 2.0700× | 1.2857× |
+| Expanded9 | 15.0764 | 9.3596 | 7.2848 | 2.0696× | 1.2848× |
 
-Map MAE and maximum error are computed over supported pixels; positive-pixel
-MAE restricts that set to baseline probability >0.2.
+The 2× claim is relative to v1.0. This continuation improves the latest v1.1
+baseline by another approximately 1.285×. Neither ratio includes a stride gain.
 
-Summing the three measured model runtimes gives 169.68 → 80.66 seconds
-(2.104×). This is a sum of inference timings, not a measurement of the
-complete rendering/production workflow.
+| Final map vs v1.0 | Probability MAE | Maximum pixel error | Positive-pixel MAE |
+|---|---:|---:|---:|
+| Studio | 0.00310550 | 0.410108 | 0.053263 |
+| Expanded9 | 0.00411484 | 0.553816 | 0.063482 |
 
-Before the full-map comparison, 64 real tiles per model (16 from each retained
-case) were compared with the pinned original model implementation:
+Map MAE and maximum error use the 13,830,216 supported pixels; positive-pixel
+MAE restricts that set to baseline probability >0.2. Against v1.1, map MAEs were
+0.00301922 and 0.00460612.
+The bound is a per-case mean, not a per-pixel or positive-pixel guarantee.
+The larger local errors above are an explicit numerical tradeoff.
 
-| Model | v1.0 forward ms / 64 tiles | v1.1 forward ms / 64 tiles | Maximum per-case MAE | Maximum pixel error |
-|---|---:|---:|---:|---:|
-| Studio | 274.115 | 170.732 | 0.000885890 | 0.026004 |
-| Expanded9 | 273.302 | 170.354 | 0.001021798 | 0.053012 |
-| Youssef | 293.302 | 128.735 | 0.020226970 | 0.156250 |
+The packaged engine also ran 64 real tiles per model, 16 from each retained case,
+against the pinned original model implementation:
 
-Retained cases: 01-control-w075, 05-fine-field-w076, original-fullheight-w076 and
-03-normal-emphasis-w077. Youssef's respective per-case MAEs were 0.020227,
-0.017137, 0.018574 and 0.013121. The FP8 encoder trades numerical precision for
-throughput within the explicitly accepted probability bound. Large per-pixel
-differences can occur even with a small map MAE, as shown above. This is not a
-claim of equal model accuracy or generalization to untested surfaces.
+| Model | v1.2 forward ms / 64 tiles | Maximum per-case MAE | Maximum pixel error |
+|---|---:|---:|---:|
+| Studio | 132.104 | 0.006889867 | 0.305609 |
+| Expanded9 | 133.377 | 0.006077919 | 0.248648 |
 
-The requirement is finite probabilities and MAE <=0.04 on **each** checked real
-case, not an average across cases. All comparisons passed. The engine refuses to
-return non-finite maps and has no lower-precision, smaller-batch or eager fallback.
+Retained cases, in order: 01-control-w075, 05-fine-field-w076,
+original-fullheight-w076 and 03-normal-emphasis-w077.
+Studio's per-case MAEs were 0.000006370, 0.000001000, 0.002201218, 0.006889867;
+Expanded9's were 0.005059092, 0.000002448, 0.005091334, 0.006077919.
+All checked cases returned finite probabilities and MAE <=0.04.
+
+Youssef's implementation is unchanged from v1.1 and was not rerun in this
+Hann-specific continuation. Its retained same-stride 4096² comparison used
+30,398 tiles, batch16 and stride21: 139.5155 → 61.8783 seconds (2.2547×),
+map MAE 0.00965530, maximum error 0.122336 and positive-pixel MAE 0.012619.
+Its 64-tile forward was 128.735 ms; maximum checked per-case MAE was 0.02022697
+and maximum pixel error 0.156250. The pinned recipe and accepted kernels remain
+the defaults in v1.2.
+
+These measurements establish throughput and probability agreement on the retained
+data, not equal model accuracy or generalization to untested surfaces. The engine
+refuses non-finite maps and has no smaller-batch, eager, CPU or legacy fallback.
 
 ### What the critical-path profile established
 
-Real native forwards were profiled with shapes, allocations, copy operations and
-GPU kernels. The final full-map pipeline sampled model-forward times of
-85.13 ms (Studio, batch32), 85.04 ms (Expanded9, batch32) and 32.53 ms
-(Youssef, batch16). Resident tile extraction took about 0.019/0.018/0.0066 ms and
-fused probability blending 0.0058/0.0051/0.0043 ms per sampled batch, respectively.
-Model computation dominates; per-tile host preparation is already eliminated.
+Actual native forwards were profiled with shapes, allocation sizes, copy operations
+and GPU kernels. The final pipeline sampled batch32 model-forward times of
+66.19 ms (Studio)
+and 66.04 ms
+(Expanded9), down from about 85 ms in v1.1. Resident tile packing remained about
+0.0197 ms and fused probability blending about 0.0051–0.0053 ms per batch.
+Model computation dominates the critical path.
 
-Hann's native FP8 3D convolutions remain the largest cost. Normalization/SiLU/
-quantization occupies approximately 14 ms and global GroupNorm reductions 9 ms
-per batch; the fused final head is about 0.66 ms. Youssef's 36 fused FP8 pointwise
-projections occupy about 12.8 ms per batch. Its original upsample and large
-pre-pool stem tensor are absent, and encoder layers no longer round-trip through
-FP16 activations. Some small FP16 decoder layout conversions remain; the observed
-NCHW↔NHWC kernels total about 0.40 ms per batch.
+Native FP8 3D convolutions remain the largest cost. Hann's normalization apply
+kernel dropped from roughly 14 ms to 7.4–7.7 ms; FP32 statistics take about 9 ms
+and coefficient generation about 0.17 ms per batch. Matrix interpolation and
+concatenation take about 1.15 ms versus roughly 5.2 ms previously. Thirty residual
+additions execute inside convolution epilogues. Large early-stage intermediate
+activations are stored as one-byte FP8; deeper layers retain two-byte BF16.
 
-The final forward profiles have no model GPU↔CPU copies. Recorded
-`_to_copy` operations are device-side precision/layout conversions, several
-already fused with depth maximum or decoder arithmetic. Global-memory
-intermediates were removed by fusion; L2/DRAM traffic was not directly counted.
+The final Hann forward profiles recorded no copy/clone/contiguous operations or
+GPU↔CPU transfers. Padded residual and up-projection inputs use views. Numerical
+conversions occur inside the GPU kernels. Global-memory intermediates were
+removed or reduced by the changes above; L2 hit rates and DRAM bytes were not
+directly counted.
 
-Input remains resident as uint8. Full native input preparation was measured in
-v1.0 and that code is unchanged: approximately 1.12 GB Hann / 1.68 GB Youssef,
-0.21/0.62 seconds to open and prepare masks, and 0.010–0.016 seconds input H2D on
-this unified-memory GH200. A forward-order contiguous view required no host copy;
-reversed or sliced views can require materialization. In the final 4096² run,
-coordinate generation took 0.010–0.046 seconds and contiguity/H2D 0.0010–0.0016
-seconds. Transfers on GH200 must not be extrapolated to PCIe hardware.
+The full pipeline keeps raw input and coordinates resident and transfers the
+final map and coverage once. On this 4096² region, coordinate generation took
+about 0.0095 seconds, host contiguity/input H2D about 0.0010 seconds, and final
+D2H about 0.0028 seconds. Input was 268,435,456 bytes and the probability output
+67,108,864 bytes. Larger native inputs, reversed depth views, cold disk data or
+PCIe systems may have different preparation and transfer costs.
 
-These are same-stride warm inference-pipeline comparisons on retained real native
-CT regions on one GH200. Timings include coordinate selection, host contiguity/H2D,
-model evaluation, blending, finalization and D2H. Disk opening/materialization
-before the timed pipeline and first-time compilation are separate. The comparison
-reused warm compiler caches. It excludes flattening, rendering, uploading and any
-stride change. OS cache was warm/mixed; there is no cold-storage throughput claim.
-A microkernel speedup is not reported as a pipeline speedup.
+These are warm inference-pipeline timings on one GH200. They include coordinate
+selection, host contiguity/H2D, evaluation, stitching, finalization and D2H.
+Disk opening/materialization before the timed pipeline and first-time compilation
+are separate. Compiler caches were warm; OS cache was warm/mixed. No cold-storage
+throughput claim is made. Flattening, rendering and uploading are outside these
+measurements. A microkernel gain is never presented as a full-pipeline speedup.
 
 ## Profile the real critical path
 
@@ -287,6 +316,34 @@ Additional measured rejections in this continuation:
   pressure and reached 193 ms before the FP8 encoder was added; the selected
   interior/strip/corner kernels had 160/132/71 registers and zero reported spills.
 - Larger FP8 pointwise tiles: 137–145 ms versus 129 ms for the selected 128×128 tile.
+
+The v1.2 continuation also measured and rejected:
+
+- Removing 48/96-channel padding even with FAST_FLOAT_FOR_FP8: 225–228 ms
+  per 64 Studio tiles versus about 170 ms for v1.1.
+- Packing early 3D layers into depth-neighbor 2D convolutions: 163–166 ms
+  versus 162 ms for the contemporary LUT path; the extra copies consumed the gain.
+- Grouping independent tiles as convolution channels for fused statistics:
+  approximately 7.0 ms for the measured convolution versus 2.25 ms; native
+  FAST_FLOAT_FOR_FP8 genstats fusion was unsupported.
+- Flattened affine/LUT normalization: 162–164 ms versus about 140 ms for
+  matrix addressing. Removing arithmetic did not compensate for the poorer layout.
+- Combining interpolation and statistics in one kernel: 146–149 ms versus
+  about 144 ms before the later residual/representation improvements.
+- FP8 only between paired convolutions: 141–143 ms; it saved little time.
+  Fully FP8-resident layers with the final kernels reached about 133 ms, but the
+  accepted hybrid had the same speed and reduced Studio's worst checked case MAE
+  from 0.0289 to 0.0069. The fully FP8 Hann route is not the default.
+- A BF16-resident fused-residual path reached about 139–140 ms. It passed accuracy
+  but missed the requested 2× target. The accepted hybrid removes additional
+  early-stage activation traffic.
+- Isolated native-plan winners were checked in whole forwards. The 192-channel
+  3³ convolution retained kernel configuration 23 after configuration 21 lost
+  full-forward time. Do not replace the checked-in plan table with microbenchmark
+  winners or a fresh runtime autotuner.
+
+These candidate timings describe the hypothesis being compared at that point;
+only the packaged full-map table above is the final pipeline speedup claim.
 
 Keep the accepted changes together and compare complete same-stride model and
 pipeline time for any genuinely new hypothesis. The numerical approximation is

@@ -63,8 +63,10 @@ def build_runtime(model, kind):
   model = hann_mega.replace(model)
   if fp8_hann.replace(model) != 68:
    raise RuntimeError("Unexpected Hann architecture; refusing a partial FP8 conversion.")
+  from . import hann_schedule
+  model = hann_schedule.replace(model)
   batch_size = 32
-  implementation = "gh200_native_fp8_convolution_fused_normalization_stem_head_hann"
+  implementation = "gh200_hybrid_fp8_bf16_fused_residual_affine_lut_matrix_hann"
   options = {}
  runtime = torch.compile(model,dynamic=False,fullgraph=True,options=options)
  return runtime, batch_size, implementation
