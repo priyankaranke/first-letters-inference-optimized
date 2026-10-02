@@ -16,6 +16,12 @@ def check_runtime():
   raise RuntimeError(f"Unvalidated runtime {actual}; install the pinned runtime {expected}. No fallback is allowed.")
  if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9,0) or "GH200" not in torch.cuda.get_device_name():
   raise RuntimeError("This measured profile requires NVIDIA GH200 (SM90). No unvalidated GPU or CPU fallback.")
+ try:
+  frontend_version = importlib.metadata.version("nvidia-cudnn-frontend")
+ except importlib.metadata.PackageNotFoundError:
+  frontend_version = None
+ if frontend_version != "1.30.0":
+  raise RuntimeError("Install the pinned nvidia-cudnn-frontend==1.30.0 with --no-deps. No slower fallback.")
  torch.set_num_threads(min(32, len(os.sched_getaffinity(0))))
  torch.backends.cudnn.benchmark = False
  torch._dynamo.config.suppress_errors = False
@@ -44,15 +50,21 @@ def build_runtime(model, kind):
  torch.nn.utils.convert_conv3d_weight_memory_format(model,torch.channels_last_3d)
  if kind == "youssef":
   model = cudnn.fuse_epilogues(hardware.fused_stem_pool(fold_batchnorm(model)),all_layers=True)
+  from . import fp8_youssef, fp8_projection
+  model = fp8_projection.replace(fp8_youssef.replace(model),(128,128,4))
   batch_size = 16
-  implementation = "gh200_folded_native_layout_cudnn_epilogues_fused_pool_gaussian"
+  implementation = "gh200_native_stem_megakernel_fp8_encoder_fused_projection_gaussian"
   options = {"layout_optimization":False}
  else:
   model = kernels.pad_tensorcore_channels(kernels.force_channels_last_activations(model))
   model = layout.coalesced_normalization(layout.fuse_norm_convolutions(layout.native_convolutions(model),True))
   model = hardware.fused_decoder(memory.matrix_normalization(model))
+  from . import fp8_hann, hann_mega
+  model = hann_mega.replace(model)
+  if fp8_hann.replace(model) != 68:
+   raise RuntimeError("Unexpected Hann architecture; refusing a partial FP8 conversion.")
   batch_size = 32
-  implementation = "gh200_broadcast_groupnorm_silu_pad_fused_trilinear_concat_hann"
+  implementation = "gh200_native_fp8_convolution_fused_normalization_stem_head_hann"
   options = {}
  runtime = torch.compile(model,dynamic=False,fullgraph=True,options=options)
  return runtime, batch_size, implementation
@@ -89,5 +101,7 @@ class Engine:
   from .pipeline import predict
   result,coverage,stats = predict(self.runtime,volume,support,"v8in" if self.kind=="youssef" else self.kind,
                                 batch_size=self.batch_size,progress=progress)
+  if not np.isfinite(result).all():
+   raise RuntimeError("Non-finite inference probabilities; refusing to save or fall back.")
   stats["runtime_implementation"] = self.implementation
   return result,coverage,stats
